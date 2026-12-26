@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="EtaRankingCrawler_Public.csproj">
+    <BuildType Project="Release" />
+  </Project>
+</Solution>
