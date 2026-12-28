@@ -99,6 +99,8 @@ internal sealed class MainForm : Form
         Timeout = TimeSpan.FromSeconds(8)
     };
 
+    private static readonly SemaphoreSlim PlaywrightInstallLock = new(1, 1);
+
     private readonly TextBox _txtOutputDir = new()
     {
         Dock = DockStyle.Fill,
@@ -755,6 +757,168 @@ internal sealed class MainForm : Form
         }
     }
 
+    private static bool IsMissingBrowserError(Exception ex)
+    {
+        var msg = ex.ToString();
+        return msg.Contains("Executable doesn't exist", StringComparison.OrdinalIgnoreCase)
+               || msg.Contains("playwright install", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasPlaywrightChromiumInstalled()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var pwRoot = Path.Combine(localAppData, "ms-playwright");
+        if (!Directory.Exists(pwRoot)) return false;
+
+        try
+        {
+            return Directory.EnumerateDirectories(pwRoot, "chromium-*")
+                .Any(dir => File.Exists(Path.Combine(dir, "chrome-win", "chrome.exe"))
+                          || File.Exists(Path.Combine(dir, "chrome-win64", "chrome.exe")));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> TryInstallPlaywrightChromiumAsync(CancellationToken token)
+    {
+        await PlaywrightInstallLock.WaitAsync(token);
+        try
+        {
+            if (HasPlaywrightChromiumInstalled())
+            {
+                return true;
+            }
+
+            SetStatus("Playwright Chromium 브라우저 설치 중...");
+            AppendLog("[Playwright] Chromium 브라우저가 없어 자동 설치를 시작합니다...");
+
+            int exitCode = await Task.Run(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                return Microsoft.Playwright.Program.Main(["install", "chromium"]);
+            }, token);
+
+            if (exitCode == 0 && HasPlaywrightChromiumInstalled())
+            {
+                AppendLog("[Playwright] Chromium 설치가 완료되었습니다.");
+                return true;
+            }
+
+            AppendLog($"[Playwright] Chromium 자동 설치가 완료되지 않았습니다. (exitCode={exitCode})");
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[Playwright] Chromium 자동 설치 실패: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            PlaywrightInstallLock.Release();
+        }
+    }
+
+    private async Task<(IBrowserContext Context, IBrowser? Browser)> LaunchBrowserSessionAsync(
+        IPlaywright playwright,
+        string userDataDir,
+        CancellationToken token)
+    {
+        var persistentOpts = new BrowserTypeLaunchPersistentContextOptions
+        {
+            Headless = false,
+            Locale = "ko-KR",
+            ViewportSize = new ViewportSize { Width = 480, Height = 0 }
+        };
+
+        try
+        {
+            var ctx = await playwright.Chromium.LaunchPersistentContextAsync(userDataDir, persistentOpts);
+            return (ctx, null);
+        }
+        catch (Exception ex) when (IsMissingBrowserError(ex))
+        {
+            AppendLog("PersistentContext 실행 실패(브라우저 미설치) -> Chromium 설치 시도");
+            if (await TryInstallPlaywrightChromiumAsync(token))
+            {
+                try
+                {
+                    var ctx = await playwright.Chromium.LaunchPersistentContextAsync(userDataDir, persistentOpts);
+                    return (ctx, null);
+                }
+                catch (Exception retryEx)
+                {
+                    AppendLog($"설치 후 PersistentContext 재시도 실패({retryEx.Message}) -> 일반 브라우저로 재시도");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"PersistentContext 실행 실패({ex.Message}) -> 일반 브라우저로 재시도");
+        }
+
+        try
+        {
+            var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+            {
+                Headless = false
+            });
+            var ctx = await browser.NewContextAsync(new BrowserNewContextOptions
+            {
+                Locale = "ko-KR",
+                ViewportSize = new ViewportSize { Width = 480, Height = 0 }
+            });
+            return (ctx, browser);
+        }
+        catch (Exception ex) when (IsMissingBrowserError(ex))
+        {
+            if (await TryInstallPlaywrightChromiumAsync(token))
+            {
+                var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+                {
+                    Headless = false
+                });
+                var ctx = await browser.NewContextAsync(new BrowserNewContextOptions
+                {
+                    Locale = "ko-KR",
+                    ViewportSize = new ViewportSize { Width = 480, Height = 0 }
+                });
+                return (ctx, browser);
+            }
+        }
+
+        foreach (var channel in new[] { "msedge", "chrome" })
+        {
+            try
+            {
+                AppendLog($"[브라우저 폴백] 시스템 {channel} 채널로 실행을 시도합니다.");
+                var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+                {
+                    Headless = false,
+                    Channel = channel
+                });
+                var ctx = await browser.NewContextAsync(new BrowserNewContextOptions
+                {
+                    Locale = "ko-KR",
+                    ViewportSize = new ViewportSize { Width = 480, Height = 0 }
+                });
+                return (ctx, browser);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[브라우저 폴백 실패] {channel}: {ex.Message}");
+            }
+        }
+
+        throw new InvalidOperationException("Playwright Chromium 설치 및 시스템 브라우저(Edge/Chrome) 실행에 모두 실패했습니다.");
+    }
+
     private async Task RunCrawlerAsync(string outPath, CancellationToken token)
     {
         const int allCharCode = 99;
@@ -778,35 +942,8 @@ internal sealed class MainForm : Form
 
         using var playwright = await Playwright.CreateAsync();
 
-        IBrowserContext context;
-        IBrowser? browser = null;
-
-        try
-        {
-            context = await playwright.Chromium.LaunchPersistentContextAsync(
-                userDataDir,
-                new BrowserTypeLaunchPersistentContextOptions
-                {
-                    Headless = false,
-                    Locale = "ko-KR",
-                    ViewportSize = new ViewportSize { Width = 480, Height = 0 }
-                });
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"PersistentContext 실행 실패({ex.Message}) -> 일반 브라우저로 재시도");
-            browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
-            {
-                Headless = false
-            });
-            _activeBrowser = browser;
-            context = await browser.NewContextAsync(new BrowserNewContextOptions
-            {
-                Locale = "ko-KR",
-                ViewportSize = new ViewportSize { Width = 480, Height = 0 }
-            });
-        }
-
+        var (context, browser) = await LaunchBrowserSessionAsync(playwright, userDataDir, token);
+        _activeBrowser = browser;
         _activeContext = context;
 
         try
